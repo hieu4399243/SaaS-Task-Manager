@@ -1,0 +1,111 @@
+version: "3.9"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: taskmanager
+      POSTGRES_USER: taskuser
+      POSTGRES_PASSWORD: taskpass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskuser -d taskmanager"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  backend:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    restart: always
+    command: >
+      sh -c "python manage.py collectstatic --noinput &&
+             daphne -b 0.0.0.0 -p 8000 config.asgi:application"
+    volumes:
+      - ./backend:/app
+      - static_files:/app/staticfiles
+      - media_files:/app/media
+    ports:
+      - "8000:8000"
+    env_file: ./backend/.env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # Celery worker — xử lý task async
+  celery_worker:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    restart: always
+    command: celery -A config worker -l info -Q default --concurrency=4
+    volumes:
+      - ./backend:/app
+    env_file: ./backend/.env
+    depends_on:
+      - db
+      - redis
+
+  # Celery Beat — scheduler chạy task theo lịch
+  celery_beat:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    restart: always
+    command: celery -A config beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    volumes:
+      - ./backend:/app
+    env_file: ./backend/.env
+    depends_on:
+      - db
+      - redis
+      - backend
+
+  # Flower — monitor Celery tasks qua web UI (port 5555)
+  flower:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    restart: always
+    command: celery -A config flower --port=5555 --basic_auth=admin:admin
+    ports:
+      - "5555:5555"
+    env_file: ./backend/.env
+    depends_on:
+      - redis
+
+  frontend:
+    build: { context: ./frontend, dockerfile: Dockerfile }
+    restart: always
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=http://localhost:8000/api
+      - VITE_WS_URL=ws://localhost:8000/ws
+
+  nginx:
+    image: nginx:alpine
+    restart: always
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - static_files:/staticfiles:ro
+      - media_files:/media:ro
+    depends_on: [backend, frontend]
+
+volumes:
+  postgres_data:
+  redis_data:
+  static_files:
+  media_files:
